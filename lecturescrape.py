@@ -2243,6 +2243,14 @@ def vault_safe(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|#^\[\]]', "-", name).strip() or "Untitled"
 
 
+def vault_note_name(d: Path, info: dict) -> str:
+    """What export calls a lecture's note. Concept notes link to it, and while
+    they built the name themselves they left out the L1/L2, so every link to
+    a lecture that has one led nowhere."""
+    parts = (lecture_date(d, info), session_marker(d), clean_title(d, info))
+    return vault_safe(" ".join(p for p in parts if p))
+
+
 def written_for(path: Path, vid: str) -> bool:
     """Whether this note's frontmatter identifies it as one export_obsidian
     wrote for this recording. Only the block between the opening and closing
@@ -2310,9 +2318,7 @@ def export_obsidian(cfg: Config, d: Path, vault: Path, notes_name: str = "notes.
     attachments = base / "attachments"
     note_dir.mkdir(parents=True, exist_ok=True)
 
-    marker = session_marker(d)
-    parts = [p for p in (date, marker, title) if p]
-    note_name = vault_safe(" ".join(parts))
+    note_name = vault_note_name(d, info)
 
     # Backstop: if a name still collides with a different lecture, keep both.
     existing = note_dir / f"{note_name}.md"
@@ -2608,7 +2614,8 @@ def build_concept_index(dirs: list[Path], notes_name: str = "notes.md") -> dict:
         f = notes_path(d, notes_name)
         if not f.exists():
             continue
-        url = lecture_info(d).get("webpage_url") or (
+        info = lecture_info(d)
+        url = info.get("webpage_url") or (
             f"https://{DEFAULT_HOST}/Panopto/Pages/Viewer.aspx?id={lecture_id(d)}")
 
         for c in parse_concepts(f.read_text()):
@@ -2622,7 +2629,7 @@ def build_concept_index(dirs: list[Path], notes_name: str = "notes.md") -> dict:
             entry["mentions"].append({
                 "id": lecture_id(d),
                 "module": d.parent.name,
-                "lecture": clean_title(d, info),
+                "note": vault_note_name(d, info),
                 "date": lecture_date(d, info),
                 "time": c["time"],
                 "gloss": c["gloss"],
@@ -2755,7 +2762,7 @@ def write_concept_note(base: Path, entry: dict) -> None:
         stamp = hhmm(m["time"]) if m["time"] is not None else ""
         jump = (f" — [{stamp}]({m['url'].split('&')[0]}&start={int(m['time'])})"
                 if m["time"] is not None else "")
-        head = f"**[[{vault_safe((m['date'] + ' ' if m['date'] else '') + m['lecture'])}]]**{jump}"
+        head = f"**[[{m['note']}]]**{jump}"
         out.append(f"- {head}")
         if m["gloss"]:
             out.append(f"  {m['gloss']}")
