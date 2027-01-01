@@ -154,7 +154,7 @@ def test_the_viewers_download_path_checks_the_session_first(ls, cfg, fake_ytdlp,
     monkeypatch.setattr(ls, "browser_data_blocked", lambda browser: True)
     monkeypatch.setattr(ls, "find_by_id", lambda vid: None)
     downloads = []
-    monkeypatch.setattr(subprocess, "call", lambda *a, **k: downloads.append(a) or 0)
+    monkeypatch.setattr(ls, "stream", lambda cmd: downloads.append(cmd) or 0)
     fake_ytdlp(returncode=1, stderr=COOKIES_MISSING)
 
     lecture = ("https://recapexeter.cloud.panopto.eu/Panopto/Pages/Viewer.aspx"
@@ -166,7 +166,7 @@ def test_the_viewers_download_path_checks_the_session_first(ls, cfg, fake_ytdlp,
 
 def test_a_download_failure_does_not_claim_a_cause_it_cannot_know(ls, cfg, fake_ytdlp, monkeypatch):
     monkeypatch.setattr(ls, "find_by_id", lambda vid: None)
-    monkeypatch.setattr(subprocess, "call", lambda *a, **k: 1)
+    monkeypatch.setattr(ls, "stream", lambda cmd: 1)
     fake_ytdlp(stdout="dc340e97-6b24-4109-8030-b41400e842da\n")  # session fine
     lecture = ("https://recapexeter.cloud.panopto.eu/Panopto/Pages/Viewer.aspx"
                "?id=dc340e97-6b24-4109-8030-b41400e842da")

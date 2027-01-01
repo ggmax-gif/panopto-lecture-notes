@@ -1,6 +1,6 @@
 # lecturescrape — orientation
 
-Read this before changing anything. One 3,771-line module, `lecturescrape.py`, with eleven subcommands: `sync process prune analyse export concepts verify autosync schedule serve status`. Plus a web UI and `build_app.py` for the packaged Mac app.
+Read this before changing anything. One 3,911-line module, `lecturescrape.py`, with eleven subcommands: `sync process prune analyse export concepts verify autosync schedule serve status`. Plus a web UI and `build_app.py` for the packaged Mac app.
 
 **What this is.** Panopto recording → notes covering *what the lecturer said that the slides don't*. The output is a **delta, not a summary**: timestamped transcript plus slide text from OCR, interleaved, and a model asked for the difference. Every claim carries a timestamp that deep-links back into the recording. Runs locally except the optional hosted-model step.
 
@@ -18,7 +18,7 @@ The rule the history has converged on: **when a guard misjudges, move the file, 
 pip install -r requirements-dev.txt && pytest
 ```
 
-190 tests, about a second, no network, no ffmpeg, no Vision, no model server.
+215 tests, about two seconds, no network, no ffmpeg, no Vision, no model server.
 Every lecture, slide and vault is synthesised under `tmp_path` — `library/` is
 gitignored and absent from a fresh clone, so no test can touch a real
 recording while proving the code doesn't.
@@ -29,7 +29,7 @@ the test that fails will tell you which lecture it once destroyed.**
 
 The suite was validated by reverting each fix in a scratch copy and confirming
 the matching test failed — seven mutations, seven caught, then seventeen of
-seventeen for the November 2026 audit fixes. Do that again if you
+seventeen for the November 2026 audit fixes, and 22 of 22 in January 2027. Do that again if you
 add tests here: one written after the fix proves nothing until it has been
 shown to fail without it.
 
@@ -49,6 +49,9 @@ The expensive failures here were never crashes. They were success messages.
 - **Panopto's folder API answers an unauthenticated caller with an empty list**, and yt-dlp exits 0 having listed nothing. `sync` printed "sync complete" and the weekly autosync would have done nothing, every week, all term, without ever saying so. **Exit 0 with an empty listing is a failure.** Keep it that way.
 - **Every path that runs yt-dlp must call `preflight_auth` first.** `cmd_sync` skipped it, so an expired cookie surfaced as a bare exit code. `fetch_url`, behind the viewer's Add button, skipped it too and reported every failure as "usually an expired session", including the macOS 27 block on browser data that no login fixes.
 - **On macOS 27 yt-dlp says "could not find chrome cookies database" for two different causes**: a wrong browser name, and the OS refusing to let the process read the browser's folder. `browser_data_blocked` lists the folder to tell them apart (EPERM is the block). The fix is not logging in, and not Full Disk Access either: the app was refused with it granted. It is a per-process switch in Files & Folders, and it only applies to a Python launchd started. `browser_block_advice` names the process to switch on.
+- **Run yt-dlp through `stream` in anything the daemon calls.** `subprocess.call` writes past `_Tee`, so the viewer's log showed none of its output while the error said to read the lines above.
+- **A daemon job is reused only while it is queued or running, and only for an identical request.** Matching on the URL alone made Write notes return the finished download and write nothing.
+- **Slide times can be wrong.** Some recordings deliver a screen video longer than the captions (13 November 2026: 5:42 over). `slide_overrun` detects it and the bundle tells the model. The cause is not confirmed; a real fix needs one of those videos downloaded again.
 - **Context budget arithmetic can go negative** when Ollama serves its 2,048 default. `stripped[:budget*3]` with a negative bound returned the *last* 71k characters — nearly the whole lecture pushed into a window a tenth its size, which is the exact silent eviction this code exists to prevent. Slice is clamped, and it refuses outright below `MIN_CONTEXT_BUDGET`.
 - **Ask the server what window it serves; don't trust config.** The configured number and the served number were not the same.
 - **The DELTA→SUMMARY fallback strips slide text from the pristine bundle**, not from the already-trimmed body. Refitting the trimmed body left the omission note empty, so the model was told nothing was missing while the summary prompt opened with "No slides are available."
@@ -56,6 +59,7 @@ The expensive failures here were never crashes. They were success messages.
 ## Constants that encode a measurement, not a preference
 
 - **`BLANK_FRAME_CONTRAST = 0.5`** — local contrast against the frame's own blur. The earlier measure (pixel spread on a 48×48 downsample) was *inverted* for the slides most worth keeping: dense small text averages to flat grey, so the denser the slide the blanker it scored. Across 175 slides the three closest to deletion, at 8.21, were the densest present — a LaTeX regression table. Measured now: desktop 0.14, sparsest real slide 1.24. Costs 2 ms a frame against OCR's 266 ms.
+- **OCR runs one slide at a time.** Threads were measured on 120 real slides: 1.08x at best, and the text came out different.
 - **`MIN_CONTEXT_BUDGET = 2000`** — the floor below which it refuses rather than truncates.
 - **`MIN_SLIDE_CHARS_FOR_DELTA = 600`** — below this there isn't enough slide text for a delta to mean anything, and it falls back to summary.
 - **`LINKABLE_TS_RE`** is named that because a second module-level `TIMESTAMP_RE` is defined further down for `verify` and silently won. Don't reintroduce the collision.

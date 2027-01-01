@@ -187,6 +187,7 @@ def cmd_sync(cfg: Config, args) -> None:
     if failures:
         print(f"\nfinished with problems in: {', '.join(failures)}")
         print("if this is an auth error, see the Authentication section of README.md")
+        sys.exit(1)                   # a script or `&&` must not read this as done
     else:
         print("\nsync complete")
 
@@ -431,9 +432,30 @@ def find_by_id(vid: str) -> Path | None:
     return None
 
 
-def fetch_url(cfg: Config, url: str, module: str = "Unsorted") -> Path:
+def stream(cmd: list[str]) -> int:
+    """Run a command, passing its output through sys.stdout line by line.
+
+    subprocess.call hands the child the real file descriptor, which skips the
+    viewer's _Tee. Every yt-dlp line went to the daemon's own log, and the
+    panel showed "the lines above it in the log say what went wrong" with no
+    lines above it.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace", bufsize=1)
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    return proc.wait()
+
+
+def fetch_url(cfg: Config, url: str, module: str | None = None) -> Path:
     """Download one lecture and return its directory. Idempotent: if it's
-    already in the library the download archive skips it."""
+    already in the library the download archive skips it.
+
+    With no module the lecture files itself by the code in its title, as sync
+    and a captions-only fetch already do. It used to default to "Unsorted",
+    so the same lecture landed in BEE3110/ or Unsorted/ by which button
+    fetched it."""
     vid = panopto_id(url)
     if vid:
         existing = find_by_id(vid)
@@ -445,6 +467,9 @@ def fetch_url(cfg: Config, url: str, module: str = "Unsorted") -> Path:
             return existing
         if existing:
             print(f"upgrading transcript-only lecture: {existing.name[:52]}")
+            # Into the directory it already has, or the video arrives in a
+            # second copy of the lecture.
+            module = existing.parent.name
 
     # The viewer's Add and "Get video & slides" buttons come through here.
     # Without this check every failure was reported as an expired session,
@@ -452,7 +477,7 @@ def fetch_url(cfg: Config, url: str, module: str = "Unsorted") -> Path:
     preflight_auth(cfg, url)
 
     print("downloading...")
-    rc = subprocess.call(ytdlp_cmd(cfg, module, url) + [url])
+    rc = stream(ytdlp_cmd(cfg, module, url) + [url])
     if rc != 0:
         raise RuntimeError(
             "yt-dlp exited with an error after the session check passed. "
@@ -481,14 +506,19 @@ def fetch_captions(cfg: Config, url: str, module: str | None = None) -> list[Pat
 
     print("fetching captions only (no video)...")
     before = set(lecture_dirs())
-    rc = subprocess.call(cmd + [url])
+    rc = stream(cmd + [url])
     if rc != 0:
         print("  (yt-dlp reported errors; continuing with whatever arrived)")
 
     after = lecture_dirs()
     fresh = [d for d in after if d not in before]
-    got = fresh or [d for d in after if panopto_id(url) and
-                    d.name.endswith(f"[{panopto_id(url)}]")]
+    vid = panopto_id(url)
+    got = fresh or [d for d in after if vid and d.name.endswith(f"[{vid}]")]
+    if not got and not vid and rc == 0:
+        # A folder whose lectures are all here already. preflight_auth has
+        # just listed it, so this is not an expired session.
+        print("nothing new in this folder")
+        return []
     if not got:
         raise RuntimeError(
             "no captions arrived — the lecture may have none, or your Recap "
@@ -498,26 +528,29 @@ def fetch_captions(cfg: Config, url: str, module: str | None = None) -> list[Pat
 
 
 def fetch_folder(cfg: Config, url: str, module: str | None = None) -> list[Path]:
-    """Download a whole Panopto folder. Returns every lecture it contains,
-    including ones already present — the download archive skips those."""
-    before = {d for d in lecture_dirs()}
+    """Download a whole Panopto folder. Returns the lectures that arrived: new
+    ones, and transcript-only ones that gained a video.
+
+    With nothing new it used to return the entire library, every module in
+    it, and the daemon then reprocessed all of them and opened the first."""
+    before = {d: bool(find_video(d)) for d in lecture_dirs()}
 
     preflight_auth(cfg, url)
 
     print("downloading module...")
-    rc = subprocess.call(ytdlp_cmd(cfg, module, url) + [url])
+    rc = stream(ytdlp_cmd(cfg, module, url) + [url])
     if rc != 0:
         print("  (yt-dlp reported errors; continuing with whatever arrived)")
 
-    after = [d for d in lecture_dirs()]
-    fresh = [d for d in after if d not in before]
-    if not fresh and not after:
+    after = lecture_dirs()
+    arrived = [d for d in after
+               if d not in before or (find_video(d) and not before[d])]
+    if not arrived and rc != 0:
         raise RuntimeError(
-            "nothing downloaded — check the folder URL, and that you're logged "
-            f"into Recap in {cfg.browser}"
-        )
-    print(f"{len(fresh)} new lecture(s), {len(after)} in the library")
-    return fresh or after
+            "nothing downloaded, and yt-dlp reported an error. The lines "
+            "above it in the log say what went wrong.")
+    print(f"{len(arrived)} new lecture(s), {len(after)} in the library")
+    return arrived
 
 
 # ---------------------------------------------------------------- process
@@ -723,7 +756,14 @@ def has_audio(media: Path) -> bool:
 def fetch_audio(cfg: Config, d: Path) -> Path:
     """The screen-capture stream carries no audio, so pull the smallest
     audio-bearing stream separately when Whisper needs it."""
-    cached = next(iter(d.glob("audio_src.*")), None)
+    def finished() -> Path | None:
+        # An interrupted download leaves audio_src.mp4.part behind, which
+        # matches audio_src.* and was transcribed as if it were the lecture.
+        return next((p for p in sorted(d.glob("audio_src.*"))
+                     if ".part" not in p.name
+                     and p.suffix not in (".ytdl", ".temp")), None)
+
+    cached = finished()
     if cached:
         return cached
 
@@ -732,7 +772,7 @@ def fetch_audio(cfg: Config, d: Path) -> Path:
         raise RuntimeError("no audio in the video and no source URL to re-fetch it")
 
     print("  video has no audio track — fetching audio stream...")
-    rc = subprocess.call([
+    rc = stream([
         "yt-dlp",
         "--cookies-from-browser", cfg.browser,
         "-f", cfg.audio_format,
@@ -740,9 +780,10 @@ def fetch_audio(cfg: Config, d: Path) -> Path:
         "-o", "audio_src.%(ext)s",
         "--no-write-info-json", "--no-write-subs",
         "--retries", "5", "--concurrent-fragments", "4",
+        "--progress-delta", "5", "--newline",
         url,
     ])
-    got = next(iter(d.glob("audio_src.*")), None)
+    got = finished()
     if rc != 0 or not got:
         raise RuntimeError("couldn't fetch an audio stream for transcription")
     return got
@@ -762,11 +803,15 @@ def whisper_transcribe(cfg: Config, d: Path, video: Path) -> list[dict]:
     audio = d / "audio.wav"
     if not audio.exists():
         print("  extracting audio...")
+        # Renamed only once ffmpeg has finished. A run stopped halfway left a
+        # short audio.wav, and the next one transcribed it as the whole thing.
+        partial = d / "audio.partial.wav"
         run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
              "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
-             "-c:a", "pcm_s16le", str(audio)]
+             "-c:a", "pcm_s16le", str(partial)]
         )
+        partial.rename(audio)
 
     print(f"  transcribing locally with {cfg.whisper_model} ...")
     result = mlx_whisper.transcribe(
@@ -1070,6 +1115,13 @@ def is_pruned(d: Path) -> bool:
     return not find_video(d) and slides_extracted(d)
 
 
+def prunable(d: Path) -> bool:
+    """Whether the recording can go: processed, with the slides out of it.
+    `prune` and the "reclaimable" line in `status` both ask this."""
+    return bool(find_video(d) and (d / "bundle.md").exists()
+                and slides_extracted(d))
+
+
 def prune_video(d: Path) -> int:
     """Drop the recording once slides and transcript are extracted.
 
@@ -1083,13 +1135,9 @@ def prune_video(d: Path) -> int:
     and `process` then reports "skip (done)" forever, because the bundle it
     checks for is present and the video it would read slides from is gone.
     """
-    video = find_video(d)
-    if not video:
+    if not prunable(d):
         return 0
-    if not (d / "bundle.md").exists():
-        return 0                      # never discard before it's been processed
-    if not slides_extracted(d):
-        return 0                      # the slides are still only inside the video
+    video = find_video(d)
     freed = video.stat().st_size
     video.unlink()
     return freed
@@ -1140,6 +1188,27 @@ def cmd_prune(cfg: Config, args) -> None:
 # ------------------------------------------------- bundle
 
 
+# How far past the end of the recording a slide may be stamped before the two
+# clocks are judged to differ. Across ten lectures the eight aligned ones all
+# end before the recording does; the two bad ones overrun by 129s and 342s.
+SLIDE_CLOCK_SLACK = 30
+
+
+def slide_overrun(d: Path, slides: list[dict]) -> float:
+    """Seconds the last slide sits past the end of the recording, or 0.
+
+    Some recordings deliver a screen video longer than the captions and the
+    duration Panopto states, so every slide time drifts late: on the BEE3110
+    lecture of 13 November, 2.5 to 6 minutes behind the speech. The notes
+    then reported slides as "never narrated" that had been discussed.
+    """
+    duration = lecture_duration(d)
+    if not duration or not slides:
+        return 0.0
+    over = max(s.get("time") or 0 for s in slides) - duration
+    return over if over > SLIDE_CLOCK_SLACK else 0.0
+
+
 def write_bundle(d: Path, segments: list[dict], slides: list[dict]):
     info = lecture_info(d)
     title = info.get("title") or d.name
@@ -1175,6 +1244,19 @@ def write_bundle(d: Path, segments: list[dict], slides: list[dict]):
             "Each slide below is followed by its text read straight off the image, "
             "which is authoritative — prefer it over the transcript for any term, "
             "figure or formula, and correct the transcript against it.",
+            "",
+        ]
+    over = slide_overrun(d, slides)
+    if over:
+        print(f"  slide times run {hhmm(over)} past the end of the recording, "
+              f"so they do not line up with the transcript")
+        lines += [
+            f"> The slide times in this recording are wrong: the last one is "
+            f"{hhmm(over)} past the end. Each slide below appears later than "
+            "the moment it was discussed. Match slides to the transcript by "
+            "what they say, take timestamps only from transcript lines, and "
+            "do not claim that a slide was skipped, not discussed, or shown "
+            "after the lecture ended.",
             "",
         ]
     lines += ["---", "", "## Transcript", ""]
@@ -1335,6 +1417,20 @@ def choose_prompt(d: Path, use_slides: bool) -> str:
     return DELTA_PROMPT if chars >= MIN_SLIDE_CHARS_FOR_DELTA else SUMMARY_PROMPT
 
 
+def one_lecture(slug: str) -> Path:
+    """The single lecture a slug names. Stops when it matches several:
+    `verify` used to check the first and say nothing about the others."""
+    dirs = [d for d in lecture_dirs() if slug.lower() in d.name.lower()]
+    if not dirs:
+        die(f"No lecture matching {slug!r}. Try `status`.")
+    if len(dirs) > 1:
+        print("Matches more than one lecture:")
+        for d in dirs:
+            print(f"  {d.name}")
+        die("be more specific")
+    return dirs[0]
+
+
 def cmd_analyse(cfg: Config, args) -> None:
     # These have to land before the batch dispatch. Applied after it, as they
     # used to be, a `--all --backend antigravity` run quietly ignored both and
@@ -1361,14 +1457,7 @@ def cmd_analyse(cfg: Config, args) -> None:
 
     if not args.slug:
         die("Name a lecture, or pass --all / --module to do a batch.")
-    dirs = [d for d in lecture_dirs() if args.slug.lower() in d.name.lower()]
-    if not dirs:
-        die(f"No lecture matching {args.slug!r}. Try `status`.")
-    if len(dirs) > 1:
-        print("Matches more than one lecture:")
-        for d in dirs:
-            print(f"  {d.name}")
-        die("be more specific")
+    d = one_lecture(args.slug)
 
     if args.prompt:
         prompt = Path(args.prompt).read_text()
@@ -1377,15 +1466,15 @@ def cmd_analyse(cfg: Config, args) -> None:
     elif args.style == "delta":
         prompt = DELTA_PROMPT
     else:
-        prompt = choose_prompt(dirs[0], use_slides=True)
+        prompt = choose_prompt(d, use_slides=True)
 
     # The delta needs the slide text, which only bundle.md carries.
     use_slides = args.slides or prompt is DELTA_PROMPT
     out_name = f"notes-{args.label}.md" if args.label else "notes.md"
-    notes = run_analysis(cfg, dirs[0], use_slides=use_slides, prompt=prompt,
+    notes = run_analysis(cfg, d, use_slides=use_slides, prompt=prompt,
                          out_name=out_name)
     print(notes)
-    print(f"\nsaved to {(dirs[0] / out_name).relative_to(ROOT)}")
+    print(f"\nsaved to {(d / out_name).relative_to(ROOT)}")
 
 
 def analyse_batch(cfg: Config, args) -> None:
@@ -2099,7 +2188,7 @@ def run_analysis(cfg: Config, d: Path, use_slides: bool = False,
         return notes
 
     try:
-        from openai import OpenAI
+        from openai import OpenAI, OpenAIError
     except ImportError:
         raise RuntimeError("pip install openai")
 
@@ -2123,10 +2212,13 @@ def run_analysis(cfg: Config, d: Path, use_slides: bool = False,
     # the weights — so it fails after 30 minutes having achieved nothing.
     client = OpenAI(base_url=cfg.endpoint, api_key=key,
                     timeout=cfg.request_timeout, max_retries=1)
-    resp = client.chat.completions.create(
-        model=cfg.model,
-        messages=[{"role": "user", "content": content}],
-    )
+    try:
+        resp = client.chat.completions.create(
+            model=cfg.model,
+            messages=[{"role": "user", "content": content}],
+        )
+    except OpenAIError as e:
+        raise RuntimeError(f"{cfg.model} failed: {str(e)[:400]}") from None
     msg = resp.choices[0].message
     notes = msg.content or ""
     if not notes.strip():
@@ -2144,6 +2236,19 @@ def run_analysis(cfg: Config, d: Path, use_slides: bool = False,
             f"{cfg.model} returned neither notes nor reasoning. Try a smaller "
             f"bundle, or a different model."
         )
+    if resp.choices[0].finish_reason == "length":
+        # The claude backend already refuses these: cut-off notes read as
+        # complete. A local run can take 20 minutes, so the text is kept,
+        # where nothing lists it as notes.
+        bin_ = d / ".trash"
+        bin_.mkdir(exist_ok=True)
+        cut = bin_ / f"cut-off.{time.strftime('%Y%m%d-%H%M%S')}.md"
+        cut.write_text(notes + "\n")
+        raise RuntimeError(
+            f"{cfg.model} ran out of room before the notes were finished, so "
+            f"{out_name} was not written. What it produced is in "
+            f"{cut.relative_to(d)}. Raise reserve_output_tokens in "
+            f"config.yaml, or use a model with a larger window.")
     write_notes(d, out_name, notes)
     return notes
 
@@ -2243,6 +2348,14 @@ def vault_safe(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|#^\[\]]', "-", name).strip() or "Untitled"
 
 
+def vault_note_name(d: Path, info: dict) -> str:
+    """What export calls a lecture's note. Concept notes link to it, and while
+    they built the name themselves they left out the L1/L2, so every link to
+    a lecture that has one led nowhere."""
+    parts = (lecture_date(d, info), session_marker(d), clean_title(d, info))
+    return vault_safe(" ".join(p for p in parts if p))
+
+
 def written_for(path: Path, vid: str) -> bool:
     """Whether this note's frontmatter identifies it as one export_obsidian
     wrote for this recording. Only the block between the opening and closing
@@ -2310,9 +2423,7 @@ def export_obsidian(cfg: Config, d: Path, vault: Path, notes_name: str = "notes.
     attachments = base / "attachments"
     note_dir.mkdir(parents=True, exist_ok=True)
 
-    marker = session_marker(d)
-    parts = [p for p in (date, marker, title) if p]
-    note_name = vault_safe(" ".join(parts))
+    note_name = vault_note_name(d, info)
 
     # Backstop: if a name still collides with a different lecture, keep both.
     existing = note_dir / f"{note_name}.md"
@@ -2608,7 +2719,8 @@ def build_concept_index(dirs: list[Path], notes_name: str = "notes.md") -> dict:
         f = notes_path(d, notes_name)
         if not f.exists():
             continue
-        url = lecture_info(d).get("webpage_url") or (
+        info = lecture_info(d)
+        url = info.get("webpage_url") or (
             f"https://{DEFAULT_HOST}/Panopto/Pages/Viewer.aspx?id={lecture_id(d)}")
 
         for c in parse_concepts(f.read_text()):
@@ -2622,7 +2734,7 @@ def build_concept_index(dirs: list[Path], notes_name: str = "notes.md") -> dict:
             entry["mentions"].append({
                 "id": lecture_id(d),
                 "module": d.parent.name,
-                "lecture": clean_title(d, info),
+                "note": vault_note_name(d, info),
                 "date": lecture_date(d, info),
                 "time": c["time"],
                 "gloss": c["gloss"],
@@ -2755,7 +2867,7 @@ def write_concept_note(base: Path, entry: dict) -> None:
         stamp = hhmm(m["time"]) if m["time"] is not None else ""
         jump = (f" — [{stamp}]({m['url'].split('&')[0]}&start={int(m['time'])})"
                 if m["time"] is not None else "")
-        head = f"**[[{vault_safe((m['date'] + ' ' if m['date'] else '') + m['lecture'])}]]**{jump}"
+        head = f"**[[{m['note']}]]**{jump}"
         out.append(f"- {head}")
         if m["gloss"]:
             out.append(f"  {m['gloss']}")
@@ -2952,10 +3064,7 @@ def verify_notes(d: Path, notes_name: str = "notes.md") -> dict:
 
 
 def cmd_verify(cfg: Config, args) -> None:
-    dirs = [d for d in lecture_dirs() if args.slug.lower() in d.name.lower()]
-    if not dirs:
-        die(f"No lecture matching {args.slug!r}.")
-    d = dirs[0]
+    d = one_lecture(args.slug)
 
     r = verify_notes(d, args.notes or "notes.md")
     if "error" in r:
@@ -3007,8 +3116,7 @@ def library_index() -> list[dict]:
             "title": display_title(d),
             "duration": lecture_duration(d),
             "has_transcript": (d / "transcript.json").exists(),
-            "has_slides": bool(json.loads((d / "slides.json").read_text() or "[]"))
-                          if (d / "slides.json").exists() else False,
+            "has_slides": slides_extracted(d),
             "has_video": bool(video),
             "pruned": is_pruned(d),
             "size": dir_size(d),
@@ -3112,7 +3220,10 @@ def cmd_autosync(cfg: Config, args) -> None:
         # Only look at the newest few — a Recap folder can hold hundreds, and
         # anything new lands at the top.
         cmd += ["--playlist-items", f"1:{args.check or cfg.autosync_check}"]
-        subprocess.call(cmd + [target["url"]])
+        rc = subprocess.call(cmd + [target["url"]])
+        if rc != 0:
+            problems.append(f"yt-dlp exited {rc} for {name or target['id'][:8]}, "
+                            f"so some recordings may be missing. See the log.")
 
     new = [d for d in lecture_dirs() if lecture_id(d) not in before]
 
@@ -3126,11 +3237,6 @@ def cmd_autosync(cfg: Config, args) -> None:
                    f"{len(new)} downloaded but not processed — {str(e)[:120]}")
             raise
 
-    if problems:
-        notify("Lecture sync failed", problems[0][:170])
-        print(f"\nproblems:\n  " + "\n  ".join(problems))
-        return
-
     if new:
         titles = ", ".join(display_title(d)[:40] for d in new[:3])
         extra = f" (+{len(new) - 3} more)" if len(new) > 3 else ""
@@ -3138,8 +3244,13 @@ def cmd_autosync(cfg: Config, args) -> None:
         print(f"\n{len(new)} new lecture(s):")
         for d in new:
             print(f"  {display_title(d)[:64]}")
-    else:
+    elif not problems:
         print("\nnothing new")
+
+    if problems:
+        notify("Lecture sync failed", problems[0][:170])
+        print("\nproblems:\n  " + "\n  ".join(problems))
+        sys.exit(1)                   # launchctl list shows the last exit code
 
 
 def agent_plist_path() -> Path:
@@ -3373,7 +3484,7 @@ def build_server(cfg: Config, port: int):
                         targets = fetch_folder(cfg, job["url"], job["module"] or None)
                     else:
                         targets = [fetch_url(cfg, job["url"],
-                                             job["module"] or "Unsorted")]
+                                             job["module"] or None)]
 
                     # One unprocessable lecture must not sink a whole module.
                     done, failed = [], []
@@ -3396,13 +3507,13 @@ def build_server(cfg: Config, port: int):
                             failed.append(d.name)
                             print(f"  ! skipped {d.name[:50]}: {e}")
 
-                    if not done:
+                    if failed and not done:
                         raise RuntimeError(
-                            "nothing could be processed"
-                            + (f" ({len(failed)} failed)" if failed else ""))
+                            f"nothing could be processed ({len(failed)} failed)")
 
-                    first = done[0]
-                    job["dir"], job["title"] = str(first), first.name
+                    first = done[0] if done else None    # a folder, all here
+                    if first:
+                        job["dir"], job["title"] = str(first), first.name
                     job["lectures"] = [lecture_id(d) for d in done]
                     job["failed"] = failed
 
@@ -3600,12 +3711,6 @@ def build_server(cfg: Config, port: int):
                              "folder URL (…/List.aspx?folderID=…)."
                 })
 
-            # already queued or finished? hand back the existing job
-            for j in jobs.values():
-                if j["url"] == target["url"] and j["state"] in ("queued", "running",
-                                                                "done"):
-                    return self._send(200, j)
-
             module = req.get("module") or ""
             job = {
                 "id": uuid.uuid4().hex[:12],
@@ -3622,14 +3727,25 @@ def build_server(cfg: Config, port: int):
                 "title": None,
                 "lectures": [],
             }
+            # A second click on the same button gets the job already under way.
+            # Only that: matching on the URL alone, finished jobs included,
+            # meant Write notes on a lecture added in the same session handed
+            # back the finished download and never wrote any.
+            asks = ("url", "module", "analyse", "slides", "captions_only")
             with lock:
-                jobs[job["id"]] = job
+                same = next((j for j in jobs.values()
+                             if j["state"] in ("queued", "running")
+                             and all(j[k] == job[k] for k in asks)), None)
+                if not same:
+                    jobs[job["id"]] = job
                 # Don't accumulate finished jobs for the life of the daemon.
                 if len(jobs) > MAX_JOBS_KEPT:
                     stale = [k for k, v in list(jobs.items())
                              if v["state"] in ("done", "error")][:-MAX_JOBS_KEPT // 2]
                     for k in stale:
                         jobs.pop(k, None)
+            if same:
+                return self._send(200, job_snapshot(same, lock))
             pending.put(job)
             return self._send(202, job_snapshot(job, lock))
 
@@ -3671,8 +3787,7 @@ def cmd_status(cfg: Config, args) -> None:
     print("\nT=transcript  S=slides  B=bundle  N=notes")
     print(f"library: {human_size(total)}")
     reclaimable = sum(
-        find_video(d).stat().st_size for d in dirs
-        if find_video(d) and (d / "bundle.md").exists())
+        find_video(d).stat().st_size for d in dirs if prunable(d))
     if reclaimable:
         print(f"{human_size(reclaimable)} reclaimable — run `prune`")
 
@@ -3786,7 +3901,10 @@ def main() -> None:
     s.set_defaults(func=cmd_status)
 
     args = p.parse_args()
-    args.func(Config.load(), args)
+    try:
+        args.func(Config.load(), args)
+    except RuntimeError as e:         # raised with a message meant to be read
+        die(str(e))
 
 
 if __name__ == "__main__":
