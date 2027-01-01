@@ -755,7 +755,14 @@ def has_audio(media: Path) -> bool:
 def fetch_audio(cfg: Config, d: Path) -> Path:
     """The screen-capture stream carries no audio, so pull the smallest
     audio-bearing stream separately when Whisper needs it."""
-    cached = next(iter(d.glob("audio_src.*")), None)
+    def finished() -> Path | None:
+        # An interrupted download leaves audio_src.mp4.part behind, which
+        # matches audio_src.* and was transcribed as if it were the lecture.
+        return next((p for p in sorted(d.glob("audio_src.*"))
+                     if ".part" not in p.name
+                     and p.suffix not in (".ytdl", ".temp")), None)
+
+    cached = finished()
     if cached:
         return cached
 
@@ -764,7 +771,7 @@ def fetch_audio(cfg: Config, d: Path) -> Path:
         raise RuntimeError("no audio in the video and no source URL to re-fetch it")
 
     print("  video has no audio track — fetching audio stream...")
-    rc = subprocess.call([
+    rc = stream([
         "yt-dlp",
         "--cookies-from-browser", cfg.browser,
         "-f", cfg.audio_format,
@@ -772,9 +779,10 @@ def fetch_audio(cfg: Config, d: Path) -> Path:
         "-o", "audio_src.%(ext)s",
         "--no-write-info-json", "--no-write-subs",
         "--retries", "5", "--concurrent-fragments", "4",
+        "--progress-delta", "5", "--newline",
         url,
     ])
-    got = next(iter(d.glob("audio_src.*")), None)
+    got = finished()
     if rc != 0 or not got:
         raise RuntimeError("couldn't fetch an audio stream for transcription")
     return got
@@ -794,11 +802,15 @@ def whisper_transcribe(cfg: Config, d: Path, video: Path) -> list[dict]:
     audio = d / "audio.wav"
     if not audio.exists():
         print("  extracting audio...")
+        # Renamed only once ffmpeg has finished. A run stopped halfway left a
+        # short audio.wav, and the next one transcribed it as the whole thing.
+        partial = d / "audio.partial.wav"
         run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
              "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
-             "-c:a", "pcm_s16le", str(audio)]
+             "-c:a", "pcm_s16le", str(partial)]
         )
+        partial.rename(audio)
 
     print(f"  transcribing locally with {cfg.whisper_model} ...")
     result = mlx_whisper.transcribe(

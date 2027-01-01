@@ -114,6 +114,36 @@ def test_a_failed_folder_download_still_fails(ls, cfg, library, lecture,
         ls.fetch_captions(cfg(), FOLDER)
 
 
+# -------------------------------------------------------- half-written audio
+
+def test_an_interrupted_audio_download_is_not_transcribed(ls, cfg, lecture,
+                                                          monkeypatch):
+    d, _ = lecture(info={"webpage_url": LECTURE})
+    (d / "audio_src.mp4.part").write_bytes(b"half")
+    (d / "audio_src.mp4.ytdl").write_bytes(b"{}")
+
+    def download(cmd):
+        (d / "audio_src.mp4").write_bytes(b"whole")
+        return 0
+    monkeypatch.setattr(ls, "stream", download)
+    assert ls.fetch_audio(cfg(), d).name == "audio_src.mp4"
+
+
+def test_an_interrupted_audio_extraction_is_not_transcribed(ls, cfg, lecture,
+                                                            monkeypatch):
+    d, _ = lecture(video=True)
+    monkeypatch.setitem(sys.modules, "mlx_whisper", SimpleNamespace())
+    monkeypatch.setattr(ls, "has_audio", lambda p: True)
+
+    def stopped(cmd, capture=False):
+        open(cmd[-1], "wb").write(b"short")
+        raise KeyboardInterrupt
+    monkeypatch.setattr(ls, "run", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        ls.whisper_transcribe(cfg(), d, d / "video.mp4")
+    assert not (d / "audio.wav").exists()
+
+
 # ------------------------------------------------------------- daemon jobs
 
 @pytest.fixture
