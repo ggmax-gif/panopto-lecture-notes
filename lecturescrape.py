@@ -1184,6 +1184,27 @@ def cmd_prune(cfg: Config, args) -> None:
 # ------------------------------------------------- bundle
 
 
+# How far past the end of the recording a slide may be stamped before the two
+# clocks are judged to differ. Across ten lectures the eight aligned ones all
+# end before the recording does; the two bad ones overrun by 129s and 342s.
+SLIDE_CLOCK_SLACK = 30
+
+
+def slide_overrun(d: Path, slides: list[dict]) -> float:
+    """Seconds the last slide sits past the end of the recording, or 0.
+
+    Some recordings deliver a screen video longer than the captions and the
+    duration Panopto states, so every slide time drifts late: on the BEE3110
+    lecture of 13 November, 2.5 to 6 minutes behind the speech. The notes
+    then reported slides as "never narrated" that had been discussed.
+    """
+    duration = lecture_duration(d)
+    if not duration or not slides:
+        return 0.0
+    over = max(s.get("time") or 0 for s in slides) - duration
+    return over if over > SLIDE_CLOCK_SLACK else 0.0
+
+
 def write_bundle(d: Path, segments: list[dict], slides: list[dict]):
     info = lecture_info(d)
     title = info.get("title") or d.name
@@ -1219,6 +1240,19 @@ def write_bundle(d: Path, segments: list[dict], slides: list[dict]):
             "Each slide below is followed by its text read straight off the image, "
             "which is authoritative — prefer it over the transcript for any term, "
             "figure or formula, and correct the transcript against it.",
+            "",
+        ]
+    over = slide_overrun(d, slides)
+    if over:
+        print(f"  slide times run {hhmm(over)} past the end of the recording, "
+              f"so they do not line up with the transcript")
+        lines += [
+            f"> The slide times in this recording are wrong: the last one is "
+            f"{hhmm(over)} past the end. Each slide below appears later than "
+            "the moment it was discussed. Match slides to the transcript by "
+            "what they say, take timestamps only from transcript lines, and "
+            "do not claim that a slide was skipped, not discussed, or shown "
+            "after the lecture ended.",
             "",
         ]
     lines += ["---", "", "## Transcript", ""]
@@ -2143,7 +2177,7 @@ def run_analysis(cfg: Config, d: Path, use_slides: bool = False,
         return notes
 
     try:
-        from openai import OpenAI
+        from openai import OpenAI, OpenAIError
     except ImportError:
         raise RuntimeError("pip install openai")
 
@@ -2167,10 +2201,13 @@ def run_analysis(cfg: Config, d: Path, use_slides: bool = False,
     # the weights — so it fails after 30 minutes having achieved nothing.
     client = OpenAI(base_url=cfg.endpoint, api_key=key,
                     timeout=cfg.request_timeout, max_retries=1)
-    resp = client.chat.completions.create(
-        model=cfg.model,
-        messages=[{"role": "user", "content": content}],
-    )
+    try:
+        resp = client.chat.completions.create(
+            model=cfg.model,
+            messages=[{"role": "user", "content": content}],
+        )
+    except OpenAIError as e:
+        raise RuntimeError(f"{cfg.model} failed: {str(e)[:400]}") from None
     msg = resp.choices[0].message
     notes = msg.content or ""
     if not notes.strip():
@@ -2188,6 +2225,19 @@ def run_analysis(cfg: Config, d: Path, use_slides: bool = False,
             f"{cfg.model} returned neither notes nor reasoning. Try a smaller "
             f"bundle, or a different model."
         )
+    if resp.choices[0].finish_reason == "length":
+        # The claude backend already refuses these: cut-off notes read as
+        # complete. A local run can take 20 minutes, so the text is kept,
+        # where nothing lists it as notes.
+        bin_ = d / ".trash"
+        bin_.mkdir(exist_ok=True)
+        cut = bin_ / f"cut-off.{time.strftime('%Y%m%d-%H%M%S')}.md"
+        cut.write_text(notes + "\n")
+        raise RuntimeError(
+            f"{cfg.model} ran out of room before the notes were finished, so "
+            f"{out_name} was not written. What it produced is in "
+            f"{cut.relative_to(d)}. Raise reserve_output_tokens in "
+            f"config.yaml, or use a model with a larger window.")
     write_notes(d, out_name, notes)
     return notes
 
@@ -3842,7 +3892,10 @@ def main() -> None:
     s.set_defaults(func=cmd_status)
 
     args = p.parse_args()
-    args.func(Config.load(), args)
+    try:
+        args.func(Config.load(), args)
+    except RuntimeError as e:         # raised with a message meant to be read
+        die(str(e))
 
 
 if __name__ == "__main__":
