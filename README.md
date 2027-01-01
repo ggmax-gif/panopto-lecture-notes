@@ -353,7 +353,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-190 tests, about a second, no network. They need neither ffmpeg, yt-dlp, Vision
+215 tests, about a second, no network. They need neither ffmpeg, yt-dlp, Vision
 nor a model server: OCR is stubbed, `subprocess.run` is faked, and every
 lecture, slide and vault is synthesised in a temp directory — `library/` is
 gitignored and does not exist on a fresh clone, so it could not be a fixture
