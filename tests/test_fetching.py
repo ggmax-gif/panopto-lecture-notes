@@ -208,3 +208,26 @@ def test_a_double_click_does_not_queue_the_job_twice(post):
 def test_a_folder_with_nothing_new_finishes_cleanly(post):
     job = post(url=FOLDER, analyse=False)
     assert job["state"] == "done" and job["lectures"] == []
+
+
+# ------------------------------------------------ failures that exited zero
+
+def test_sync_exits_nonzero_when_a_source_failed(ls, cfg, library, monkeypatch):
+    monkeypatch.setattr(ls, "have", lambda b: True)
+    monkeypatch.setattr(ls.subprocess, "call", lambda cmd: 1)
+    args = SimpleNamespace(url=FOLDER, name=None, limit=None, dry_run=False,
+                           captions_only=True)
+    with pytest.raises(SystemExit) as e:
+        ls.cmd_sync(cfg(), args)
+    assert e.value.code == 1
+
+
+def test_autosync_reports_a_failed_download(ls, cfg, library, monkeypatch, capsys):
+    """Its exit code was dropped, and the run printed "nothing new"."""
+    told = []
+    monkeypatch.setattr(ls, "have", lambda b: True)
+    monkeypatch.setattr(ls, "notify", lambda *a: told.append(a))
+    monkeypatch.setattr(ls.subprocess, "call", lambda cmd: 1)
+    with pytest.raises(SystemExit):
+        ls.cmd_autosync(cfg(sources=[{"url": FOLDER}]), SimpleNamespace(check=None))
+    assert told and "nothing new" not in capsys.readouterr().out

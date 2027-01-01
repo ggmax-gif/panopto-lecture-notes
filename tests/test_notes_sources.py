@@ -101,3 +101,25 @@ def test_a_model_server_error_is_one_line(ls, cfg, lecture, local_model):
     local_model(error="Insufficient Memory")
     with pytest.raises(RuntimeError, match="Insufficient Memory"):
         ls.run_analysis(cfg(), d)
+
+
+# ------------------------------------------------------------ one predicate
+
+def test_verify_stops_when_a_name_matches_several(ls, cfg, lecture, tmp_path,
+                                                  monkeypatch):
+    monkeypatch.setattr(ls, "LIBRARY", tmp_path / "library")
+    lecture(info={"title": "x"}, notes="# N\n", bundle="b")
+    lecture(vid=VID[:-1] + "b", info={"title": "y"}, notes="# N\n", bundle="b")
+    with pytest.raises(SystemExit):
+        ls.cmd_verify(cfg(), SimpleNamespace(slug="BEF2014", notes=None))
+
+
+def test_status_offers_only_what_prune_would_take(ls, cfg, lecture, tmp_path,
+                                                  monkeypatch, capsys):
+    monkeypatch.setattr(ls, "LIBRARY", tmp_path / "library")
+    d, _ = lecture(info={"title": "x"}, video=True, bundle="b")
+    ls.cmd_status(cfg(), None)
+    assert "reclaimable" not in capsys.readouterr().out
+    (d / "slides.json").write_text(json.dumps([{"file": "a", "time": 0}]))
+    ls.cmd_status(cfg(), None)
+    assert "reclaimable" in capsys.readouterr().out

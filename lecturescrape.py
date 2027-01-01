@@ -187,6 +187,7 @@ def cmd_sync(cfg: Config, args) -> None:
     if failures:
         print(f"\nfinished with problems in: {', '.join(failures)}")
         print("if this is an auth error, see the Authentication section of README.md")
+        sys.exit(1)                   # a script or `&&` must not read this as done
     else:
         print("\nsync complete")
 
@@ -1114,6 +1115,13 @@ def is_pruned(d: Path) -> bool:
     return not find_video(d) and slides_extracted(d)
 
 
+def prunable(d: Path) -> bool:
+    """Whether the recording can go: processed, with the slides out of it.
+    `prune` and the "reclaimable" line in `status` both ask this."""
+    return bool(find_video(d) and (d / "bundle.md").exists()
+                and slides_extracted(d))
+
+
 def prune_video(d: Path) -> int:
     """Drop the recording once slides and transcript are extracted.
 
@@ -1127,13 +1135,9 @@ def prune_video(d: Path) -> int:
     and `process` then reports "skip (done)" forever, because the bundle it
     checks for is present and the video it would read slides from is gone.
     """
-    video = find_video(d)
-    if not video:
+    if not prunable(d):
         return 0
-    if not (d / "bundle.md").exists():
-        return 0                      # never discard before it's been processed
-    if not slides_extracted(d):
-        return 0                      # the slides are still only inside the video
+    video = find_video(d)
     freed = video.stat().st_size
     video.unlink()
     return freed
@@ -1413,6 +1417,20 @@ def choose_prompt(d: Path, use_slides: bool) -> str:
     return DELTA_PROMPT if chars >= MIN_SLIDE_CHARS_FOR_DELTA else SUMMARY_PROMPT
 
 
+def one_lecture(slug: str) -> Path:
+    """The single lecture a slug names. Stops when it matches several:
+    `verify` used to check the first and say nothing about the others."""
+    dirs = [d for d in lecture_dirs() if slug.lower() in d.name.lower()]
+    if not dirs:
+        die(f"No lecture matching {slug!r}. Try `status`.")
+    if len(dirs) > 1:
+        print("Matches more than one lecture:")
+        for d in dirs:
+            print(f"  {d.name}")
+        die("be more specific")
+    return dirs[0]
+
+
 def cmd_analyse(cfg: Config, args) -> None:
     # These have to land before the batch dispatch. Applied after it, as they
     # used to be, a `--all --backend antigravity` run quietly ignored both and
@@ -1439,14 +1457,7 @@ def cmd_analyse(cfg: Config, args) -> None:
 
     if not args.slug:
         die("Name a lecture, or pass --all / --module to do a batch.")
-    dirs = [d for d in lecture_dirs() if args.slug.lower() in d.name.lower()]
-    if not dirs:
-        die(f"No lecture matching {args.slug!r}. Try `status`.")
-    if len(dirs) > 1:
-        print("Matches more than one lecture:")
-        for d in dirs:
-            print(f"  {d.name}")
-        die("be more specific")
+    d = one_lecture(args.slug)
 
     if args.prompt:
         prompt = Path(args.prompt).read_text()
@@ -1455,15 +1466,15 @@ def cmd_analyse(cfg: Config, args) -> None:
     elif args.style == "delta":
         prompt = DELTA_PROMPT
     else:
-        prompt = choose_prompt(dirs[0], use_slides=True)
+        prompt = choose_prompt(d, use_slides=True)
 
     # The delta needs the slide text, which only bundle.md carries.
     use_slides = args.slides or prompt is DELTA_PROMPT
     out_name = f"notes-{args.label}.md" if args.label else "notes.md"
-    notes = run_analysis(cfg, dirs[0], use_slides=use_slides, prompt=prompt,
+    notes = run_analysis(cfg, d, use_slides=use_slides, prompt=prompt,
                          out_name=out_name)
     print(notes)
-    print(f"\nsaved to {(dirs[0] / out_name).relative_to(ROOT)}")
+    print(f"\nsaved to {(d / out_name).relative_to(ROOT)}")
 
 
 def analyse_batch(cfg: Config, args) -> None:
@@ -3053,10 +3064,7 @@ def verify_notes(d: Path, notes_name: str = "notes.md") -> dict:
 
 
 def cmd_verify(cfg: Config, args) -> None:
-    dirs = [d for d in lecture_dirs() if args.slug.lower() in d.name.lower()]
-    if not dirs:
-        die(f"No lecture matching {args.slug!r}.")
-    d = dirs[0]
+    d = one_lecture(args.slug)
 
     r = verify_notes(d, args.notes or "notes.md")
     if "error" in r:
@@ -3108,8 +3116,7 @@ def library_index() -> list[dict]:
             "title": display_title(d),
             "duration": lecture_duration(d),
             "has_transcript": (d / "transcript.json").exists(),
-            "has_slides": bool(json.loads((d / "slides.json").read_text() or "[]"))
-                          if (d / "slides.json").exists() else False,
+            "has_slides": slides_extracted(d),
             "has_video": bool(video),
             "pruned": is_pruned(d),
             "size": dir_size(d),
@@ -3213,7 +3220,10 @@ def cmd_autosync(cfg: Config, args) -> None:
         # Only look at the newest few — a Recap folder can hold hundreds, and
         # anything new lands at the top.
         cmd += ["--playlist-items", f"1:{args.check or cfg.autosync_check}"]
-        subprocess.call(cmd + [target["url"]])
+        rc = subprocess.call(cmd + [target["url"]])
+        if rc != 0:
+            problems.append(f"yt-dlp exited {rc} for {name or target['id'][:8]}, "
+                            f"so some recordings may be missing. See the log.")
 
     new = [d for d in lecture_dirs() if lecture_id(d) not in before]
 
@@ -3227,11 +3237,6 @@ def cmd_autosync(cfg: Config, args) -> None:
                    f"{len(new)} downloaded but not processed — {str(e)[:120]}")
             raise
 
-    if problems:
-        notify("Lecture sync failed", problems[0][:170])
-        print(f"\nproblems:\n  " + "\n  ".join(problems))
-        return
-
     if new:
         titles = ", ".join(display_title(d)[:40] for d in new[:3])
         extra = f" (+{len(new) - 3} more)" if len(new) > 3 else ""
@@ -3239,8 +3244,13 @@ def cmd_autosync(cfg: Config, args) -> None:
         print(f"\n{len(new)} new lecture(s):")
         for d in new:
             print(f"  {display_title(d)[:64]}")
-    else:
+    elif not problems:
         print("\nnothing new")
+
+    if problems:
+        notify("Lecture sync failed", problems[0][:170])
+        print("\nproblems:\n  " + "\n  ".join(problems))
+        sys.exit(1)                   # launchctl list shows the last exit code
 
 
 def agent_plist_path() -> Path:
@@ -3777,8 +3787,7 @@ def cmd_status(cfg: Config, args) -> None:
     print("\nT=transcript  S=slides  B=bundle  N=notes")
     print(f"library: {human_size(total)}")
     reclaimable = sum(
-        find_video(d).stat().st_size for d in dirs
-        if find_video(d) and (d / "bundle.md").exists())
+        find_video(d).stat().st_size for d in dirs if prunable(d))
     if reclaimable:
         print(f"{human_size(reclaimable)} reclaimable — run `prune`")
 
