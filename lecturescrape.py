@@ -431,9 +431,30 @@ def find_by_id(vid: str) -> Path | None:
     return None
 
 
-def fetch_url(cfg: Config, url: str, module: str = "Unsorted") -> Path:
+def stream(cmd: list[str]) -> int:
+    """Run a command, passing its output through sys.stdout line by line.
+
+    subprocess.call hands the child the real file descriptor, which skips the
+    viewer's _Tee. Every yt-dlp line went to the daemon's own log, and the
+    panel showed "the lines above it in the log say what went wrong" with no
+    lines above it.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace", bufsize=1)
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    return proc.wait()
+
+
+def fetch_url(cfg: Config, url: str, module: str | None = None) -> Path:
     """Download one lecture and return its directory. Idempotent: if it's
-    already in the library the download archive skips it."""
+    already in the library the download archive skips it.
+
+    With no module the lecture files itself by the code in its title, as sync
+    and a captions-only fetch already do. It used to default to "Unsorted",
+    so the same lecture landed in BEE3110/ or Unsorted/ by which button
+    fetched it."""
     vid = panopto_id(url)
     if vid:
         existing = find_by_id(vid)
@@ -445,6 +466,9 @@ def fetch_url(cfg: Config, url: str, module: str = "Unsorted") -> Path:
             return existing
         if existing:
             print(f"upgrading transcript-only lecture: {existing.name[:52]}")
+            # Into the directory it already has, or the video arrives in a
+            # second copy of the lecture.
+            module = existing.parent.name
 
     # The viewer's Add and "Get video & slides" buttons come through here.
     # Without this check every failure was reported as an expired session,
@@ -452,7 +476,7 @@ def fetch_url(cfg: Config, url: str, module: str = "Unsorted") -> Path:
     preflight_auth(cfg, url)
 
     print("downloading...")
-    rc = subprocess.call(ytdlp_cmd(cfg, module, url) + [url])
+    rc = stream(ytdlp_cmd(cfg, module, url) + [url])
     if rc != 0:
         raise RuntimeError(
             "yt-dlp exited with an error after the session check passed. "
@@ -481,14 +505,19 @@ def fetch_captions(cfg: Config, url: str, module: str | None = None) -> list[Pat
 
     print("fetching captions only (no video)...")
     before = set(lecture_dirs())
-    rc = subprocess.call(cmd + [url])
+    rc = stream(cmd + [url])
     if rc != 0:
         print("  (yt-dlp reported errors; continuing with whatever arrived)")
 
     after = lecture_dirs()
     fresh = [d for d in after if d not in before]
-    got = fresh or [d for d in after if panopto_id(url) and
-                    d.name.endswith(f"[{panopto_id(url)}]")]
+    vid = panopto_id(url)
+    got = fresh or [d for d in after if vid and d.name.endswith(f"[{vid}]")]
+    if not got and not vid and rc == 0:
+        # A folder whose lectures are all here already. preflight_auth has
+        # just listed it, so this is not an expired session.
+        print("nothing new in this folder")
+        return []
     if not got:
         raise RuntimeError(
             "no captions arrived — the lecture may have none, or your Recap "
@@ -498,26 +527,29 @@ def fetch_captions(cfg: Config, url: str, module: str | None = None) -> list[Pat
 
 
 def fetch_folder(cfg: Config, url: str, module: str | None = None) -> list[Path]:
-    """Download a whole Panopto folder. Returns every lecture it contains,
-    including ones already present — the download archive skips those."""
-    before = {d for d in lecture_dirs()}
+    """Download a whole Panopto folder. Returns the lectures that arrived: new
+    ones, and transcript-only ones that gained a video.
+
+    With nothing new it used to return the entire library, every module in
+    it, and the daemon then reprocessed all of them and opened the first."""
+    before = {d: bool(find_video(d)) for d in lecture_dirs()}
 
     preflight_auth(cfg, url)
 
     print("downloading module...")
-    rc = subprocess.call(ytdlp_cmd(cfg, module, url) + [url])
+    rc = stream(ytdlp_cmd(cfg, module, url) + [url])
     if rc != 0:
         print("  (yt-dlp reported errors; continuing with whatever arrived)")
 
-    after = [d for d in lecture_dirs()]
-    fresh = [d for d in after if d not in before]
-    if not fresh and not after:
+    after = lecture_dirs()
+    arrived = [d for d in after
+               if d not in before or (find_video(d) and not before[d])]
+    if not arrived and rc != 0:
         raise RuntimeError(
-            "nothing downloaded — check the folder URL, and that you're logged "
-            f"into Recap in {cfg.browser}"
-        )
-    print(f"{len(fresh)} new lecture(s), {len(after)} in the library")
-    return fresh or after
+            "nothing downloaded, and yt-dlp reported an error. The lines "
+            "above it in the log say what went wrong.")
+    print(f"{len(arrived)} new lecture(s), {len(after)} in the library")
+    return arrived
 
 
 # ---------------------------------------------------------------- process
@@ -3380,7 +3412,7 @@ def build_server(cfg: Config, port: int):
                         targets = fetch_folder(cfg, job["url"], job["module"] or None)
                     else:
                         targets = [fetch_url(cfg, job["url"],
-                                             job["module"] or "Unsorted")]
+                                             job["module"] or None)]
 
                     # One unprocessable lecture must not sink a whole module.
                     done, failed = [], []
@@ -3403,13 +3435,13 @@ def build_server(cfg: Config, port: int):
                             failed.append(d.name)
                             print(f"  ! skipped {d.name[:50]}: {e}")
 
-                    if not done:
+                    if failed and not done:
                         raise RuntimeError(
-                            "nothing could be processed"
-                            + (f" ({len(failed)} failed)" if failed else ""))
+                            f"nothing could be processed ({len(failed)} failed)")
 
-                    first = done[0]
-                    job["dir"], job["title"] = str(first), first.name
+                    first = done[0] if done else None    # a folder, all here
+                    if first:
+                        job["dir"], job["title"] = str(first), first.name
                     job["lectures"] = [lecture_id(d) for d in done]
                     job["failed"] = failed
 
@@ -3607,12 +3639,6 @@ def build_server(cfg: Config, port: int):
                              "folder URL (…/List.aspx?folderID=…)."
                 })
 
-            # already queued or finished? hand back the existing job
-            for j in jobs.values():
-                if j["url"] == target["url"] and j["state"] in ("queued", "running",
-                                                                "done"):
-                    return self._send(200, j)
-
             module = req.get("module") or ""
             job = {
                 "id": uuid.uuid4().hex[:12],
@@ -3629,14 +3655,25 @@ def build_server(cfg: Config, port: int):
                 "title": None,
                 "lectures": [],
             }
+            # A second click on the same button gets the job already under way.
+            # Only that: matching on the URL alone, finished jobs included,
+            # meant Write notes on a lecture added in the same session handed
+            # back the finished download and never wrote any.
+            asks = ("url", "module", "analyse", "slides", "captions_only")
             with lock:
-                jobs[job["id"]] = job
+                same = next((j for j in jobs.values()
+                             if j["state"] in ("queued", "running")
+                             and all(j[k] == job[k] for k in asks)), None)
+                if not same:
+                    jobs[job["id"]] = job
                 # Don't accumulate finished jobs for the life of the daemon.
                 if len(jobs) > MAX_JOBS_KEPT:
                     stale = [k for k, v in list(jobs.items())
                              if v["state"] in ("done", "error")][:-MAX_JOBS_KEPT // 2]
                     for k in stale:
                         jobs.pop(k, None)
+            if same:
+                return self._send(200, job_snapshot(same, lock))
             pending.put(job)
             return self._send(202, job_snapshot(job, lock))
 
